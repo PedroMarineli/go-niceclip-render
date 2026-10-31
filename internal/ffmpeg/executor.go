@@ -71,17 +71,28 @@ func ExecuteRender(in RenderInput, onProgress func(pct float64, msg string)) (*R
 	// 1. Resolve o arquivo de vídeo fonte
 	srcPath := in.SrcVideoPath
 	if srcPath == "" || !fileExists(srcPath) {
-		rawBase := filepath.Base(in.ClipData.RawVideoURL)
+		if base := media.CleanBaseName(in.SrcVideoPath); base != "" {
+			srcPath = media.FindMediaFile(base, in.DataDir, nil)
+		}
+	}
+	if srcPath == "" || !fileExists(srcPath) {
+		rawBase := media.CleanBaseName(in.ClipData.RawVideoURL)
 		srcPath = media.FindMediaFile(rawBase, in.DataDir, nil)
 	}
 	if srcPath == "" || !fileExists(srcPath) {
-		// Procura qualquer MP4 disponível em data/media para fallback seguro
-		if entries, err := os.ReadDir(filepath.Join(in.DataDir, "media")); err == nil {
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".mp4") {
-					srcPath = filepath.Join(in.DataDir, "media", e.Name())
-					break
+		// Procura qualquer vídeo real disponível em /host_videos ou data/media
+		for _, dir := range []string{"/host_videos", filepath.Join(in.DataDir, "media")} {
+			if entries, err := os.ReadDir(dir); err == nil {
+				for _, e := range entries {
+					low := strings.ToLower(e.Name())
+					if !e.IsDir() && (strings.HasSuffix(low, ".mp4") || strings.HasSuffix(low, ".mov")) {
+						srcPath = filepath.Join(dir, e.Name())
+						break
+					}
 				}
+			}
+			if srcPath != "" && fileExists(srcPath) {
+				break
 			}
 		}
 	}
@@ -341,3 +352,4 @@ func fileExists(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir()
 }
+

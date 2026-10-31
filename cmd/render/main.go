@@ -152,3 +152,4 @@ func (s *RenderService) handleInternalRender(w http.ResponseWriter, r *http.Requ
 		"duration_sec":    res.DurationSec,
 	})
 }
+

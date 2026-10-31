@@ -176,3 +176,4 @@ func WriteASSFile(targetPath string, words []models.CaptionWord, style models.Ca
 	content := GenerateKaraokeASS(words, style, timeOffsetSec)
 	return os.WriteFile(targetPath, []byte(content), 0644)
 }
+

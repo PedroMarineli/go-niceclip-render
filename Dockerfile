@@ -16,3 +16,4 @@ COPY --from=builder /out/go-niceclip-render /app/go-niceclip-render
 
 EXPOSE 8001
 ENTRYPOINT ["/app/go-niceclip-render"]
+

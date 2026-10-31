@@ -29,3 +29,4 @@ func TestGenerateKaraokeASS(t *testing.T) {
 		t.Fatalf("esperava palavra em ALL CAPS no .ass")
 	}
 }
+
