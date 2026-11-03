@@ -6,10 +6,17 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/pedro/go-niceclip-pkg/models"
 )
+
+var impactWordRegex = regexp.MustCompile(`(?i)(!|clutch|ace|penta|quadra|capa|headshot|insano|absurdo|mentira|imposs[ií]vel|caraca|clipa|ganhamos|morri|socorro|gg|bizarro|surreal)`)
+
+func isImpactWord(w string) bool {
+	return impactWordRegex.MatchString(w)
+}
 
 // HexToASSColor converte "#RRGGBB" para o formato BGR do SubStation Alpha "&H00BBGGRR".
 func HexToASSColor(hexStr string, alphaByte int) string {
@@ -44,8 +51,37 @@ func FormatASSTime(sec float64) string {
 	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, cs)
 }
 
+// SynchronizeCaptionWords sincroniza as palavras com o deslocamento temporal (coldOpen + audioOffset),
+// descartando palavras com duração <= 0.04s e limitando o início a >= 0.0s.
+func SynchronizeCaptionWords(words []models.CaptionWord, timeOffsetSec float64) []models.CaptionWord {
+	var synced []models.CaptionWord
+	for _, w := range words {
+		newStart := math.Round((w.Start+timeOffsetSec)*1000) / 1000
+		newEnd := math.Round((w.End+timeOffsetSec)*1000) / 1000
+		dur := math.Round((newEnd-newStart)*1000) / 1000
+		// Descarta palavras com duração <= 0.04s
+		if dur <= 0.04 {
+			continue
+		}
+		if newStart < 0.0 {
+			newStart = 0.0
+			if newEnd <= newStart {
+				newEnd = newStart + 0.10
+			}
+		}
+		synced = append(synced, models.CaptionWord{
+			Text:    w.Text,
+			Start:   newStart,
+			End:     newEnd,
+			Speaker: w.Speaker,
+		})
+	}
+	return synced
+}
+
 // GenerateKaraokeASS constrói o conteúdo completo do arquivo .ass para um clipe 1080x1920.
 func GenerateKaraokeASS(words []models.CaptionWord, style models.CaptionStyleConfig, timeOffsetSec float64) string {
+	syncedWords := SynchronizeCaptionWords(words, timeOffsetSec)
 	if style.FontFamily == "" {
 		style = models.DefaultCaptionStyle()
 	}
@@ -106,22 +142,22 @@ func GenerateKaraokeASS(words []models.CaptionWord, style models.CaptionStyleCon
 	sb.WriteString("[Events]\n")
 	sb.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
-	for i := 0; i < len(words); i += wordsPerBlock {
+	for i := 0; i < len(syncedWords); i += wordsPerBlock {
 		endIdx := i + wordsPerBlock
-		if endIdx > len(words) {
-			endIdx = len(words)
+		if endIdx > len(syncedWords) {
+			endIdx = len(syncedWords)
 		}
-		block := words[i:endIdx]
+		block := syncedWords[i:endIdx]
 		if len(block) == 0 {
 			continue
 		}
 
 		// Emite um evento por palavra ativa no bloco para destacar a palavra atual com highlightASS
 		for activeIdx, activeWord := range block {
-			wStart := activeWord.Start + timeOffsetSec
-			wEnd := activeWord.End + timeOffsetSec
+			wStart := activeWord.Start
+			wEnd := activeWord.End
 			if activeIdx+1 < len(block) {
-				nextStart := block[activeIdx+1].Start + timeOffsetSec
+				nextStart := block[activeIdx+1].Start
 				if nextStart > wStart && nextStart < wEnd+0.25 {
 					wEnd = nextStart
 				}
@@ -154,7 +190,12 @@ func GenerateKaraokeASS(words []models.CaptionWord, style models.CaptionStyleCon
 					lineText.WriteString(" ")
 				}
 				if j == activeIdx {
-					lineText.WriteString(fmt.Sprintf(`{\1c%s\fscx108\fscy108}%s{\1c%s\fscx100\fscy100}`, highlightASS, txt, primaryASS))
+					if isImpactWord(txt) {
+						impactASS := HexToASSColor("#22D3EE", 0)
+						lineText.WriteString(fmt.Sprintf(`{\1c%s\fscx124\fscy124}%s{\1c%s\fscx100\fscy100}`, impactASS, txt, primaryASS))
+					} else {
+						lineText.WriteString(fmt.Sprintf(`{\1c%s\fscx108\fscy108}%s{\1c%s\fscx100\fscy100}`, highlightASS, txt, primaryASS))
+					}
 				} else {
 					lineText.WriteString(fmt.Sprintf(`{\1c%s}%s`, primaryASS, txt))
 				}

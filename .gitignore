@@ -2,5 +2,8 @@
 *.test
 *.out
 .env
+.env.*
+!.env.example
 go-niceclip-render
-
+.DS_Store
+Thumbs.db

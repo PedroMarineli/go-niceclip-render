@@ -38,22 +38,74 @@ type RenderOutput struct {
 }
 
 func DetectBestEncoder(preferred string) string {
-	if preferred != "" && preferred != "auto" {
-		return preferred
+	preferred = strings.ToLower(strings.TrimSpace(preferred))
+	if preferred == "libx264" {
+		return "libx264"
 	}
 	out, err := exec.Command("ffmpeg", "-encoders").CombinedOutput()
 	if err != nil {
 		return "libx264"
 	}
 	text := string(out)
-	// Verifica se há GPU NVIDIA acessível antes de escolher h264_nvenc
-	if strings.Contains(text, "h264_nvenc") {
-		if err := exec.Command("nvidia-smi").Run(); err == nil {
-			return "h264_nvenc"
-		}
+	hasNvenc := strings.Contains(text, "h264_nvenc")
+	hasGpu := exec.Command("nvidia-smi").Run() == nil
+	if (preferred == "h264_nvenc" || preferred == "auto" || preferred == "") && hasNvenc && hasGpu {
+		return "h264_nvenc"
 	}
 	return "libx264"
 }
+
+// BuildAudioFilterChain constrói a cadeia de filtros de áudio com adelay (positivo),
+// atrim com apad (negativo) e normalização EBU R128 opcional.
+func BuildAudioFilterChain(audioOffset float64, audioNorm bool) []string {
+	var aFilters []string
+	if audioOffset > 0.005 {
+		delayMs := int(math.Round(audioOffset * 1000))
+		aFilters = append(aFilters, fmt.Sprintf("adelay=%d:all=1", delayMs))
+	} else if audioOffset < -0.005 {
+		trimSec := math.Abs(audioOffset)
+		aFilters = append(aFilters, fmt.Sprintf("atrim=start=%.3f,asetpts=PTS-STARTPTS,apad", trimSec))
+	}
+	if audioNorm {
+		aFilters = append(aFilters, "loudnorm=I=-14:TP=-1.5:LRA=11")
+	}
+	return aFilters
+}
+
+// BuildFFmpegArgs constrói os argumentos completos de linha de comando para o FFmpeg.
+func BuildFFmpegArgs(startSec, durationSec float64, srcPath, filterComplex, currentV, encoder string, aFilters []string, outVideoPath string) []string {
+	args := []string{
+		"-y",
+		"-ss", fmt.Sprintf("%.3f", startSec),
+		"-t", fmt.Sprintf("%.3f", durationSec),
+		"-i", srcPath,
+		"-filter_complex", filterComplex,
+		"-map", currentV,
+		"-map", "0:a?",
+	}
+
+	if encoder == "h264_nvenc" {
+		args = append(args, "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21")
+	} else {
+		args = append(args, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22")
+	}
+
+	if len(aFilters) > 0 {
+		args = append(args, "-af", strings.Join(aFilters, ","))
+	}
+
+	args = append(args,
+		"-pix_fmt", "yuv420p",
+		"-c:a", "aac",
+		"-b:a", "192k",
+		"-movflags", "+faststart",
+		"-progress", "pipe:1",
+		"-nostats",
+		outVideoPath,
+	)
+	return args
+}
+
 
 // EscapeFFmpegFilterPath escapa barras e dois-pontos para o filtro subtitles/ass do FFmpeg.
 func EscapeFFmpegFilterPath(p string) string {
@@ -78,23 +130,6 @@ func ExecuteRender(in RenderInput, onProgress func(pct float64, msg string)) (*R
 	if srcPath == "" || !fileExists(srcPath) {
 		rawBase := media.CleanBaseName(in.ClipData.RawVideoURL)
 		srcPath = media.FindMediaFile(rawBase, in.DataDir, nil)
-	}
-	if srcPath == "" || !fileExists(srcPath) {
-		// Procura qualquer vídeo real disponível em /host_videos ou data/media
-		for _, dir := range []string{"/host_videos", filepath.Join(in.DataDir, "media")} {
-			if entries, err := os.ReadDir(dir); err == nil {
-				for _, e := range entries {
-					low := strings.ToLower(e.Name())
-					if !e.IsDir() && (strings.HasSuffix(low, ".mp4") || strings.HasSuffix(low, ".mov")) {
-						srcPath = filepath.Join(dir, e.Name())
-						break
-					}
-				}
-			}
-			if srcPath != "" && fileExists(srcPath) {
-				break
-			}
-		}
 	}
 	if srcPath == "" || !fileExists(srcPath) {
 		return nil, fmt.Errorf("arquivo de vídeo fonte não encontrado para o corte %s", in.ClipID)
@@ -165,8 +200,13 @@ func ExecuteRender(in RenderInput, onProgress func(pct float64, msg string)) (*R
 	outVideoPath := filepath.Join(exportsDir, exportFilename)
 	outASSPath := filepath.Join(exportsDir, fmt.Sprintf("niceclip_%s_%s.ass", safeClipID, stamp))
 
+	audioOffset := in.ClipData.AudioOffsetSec
+	if in.RenderRequest.AudioOffsetSec != nil {
+		audioOffset = *in.RenderRequest.AudioOffsetSec
+	}
+
 	if len(captions) > 0 {
-		_ = ass.WriteASSFile(outASSPath, captions, style, coldOpenOffset)
+		_ = ass.WriteASSFile(outASSPath, captions, style, coldOpenOffset+audioOffset)
 	}
 
 	// 6. Monta o grafo filter_complex 1080x1920
@@ -175,25 +215,43 @@ func ExecuteRender(in RenderInput, onProgress func(pct float64, msg string)) (*R
 		useBlurBg = *in.RenderRequest.UseBlurBg
 	}
 	var facecam *models.FacecamBox
-	if in.RenderRequest.Tracking != nil && in.RenderRequest.Tracking.Facecam != nil {
-		facecam = in.RenderRequest.Tracking.Facecam
+	if in.RenderRequest.Tracking != nil {
+		if in.RenderRequest.Tracking.Facecam != nil {
+			facecam = in.RenderRequest.Tracking.Facecam
+		} else if in.RenderRequest.Tracking.FacecamBox != nil {
+			facecam = in.RenderRequest.Tracking.FacecamBox
+		}
 	} else if in.ClipData.Tracking.Facecam != nil {
 		facecam = in.ClipData.Tracking.Facecam
+	} else if in.ClipData.Tracking.FacecamBox != nil {
+		facecam = in.ClipData.Tracking.FacecamBox
 	}
 	if in.RenderRequest.FacecamStyle != nil && in.RenderRequest.FacecamStyle.Enabled != nil && !*in.RenderRequest.FacecamStyle.Enabled {
 		facecam = nil
 	}
 
 	var vFilters []string
-	if facecam != nil && facecam.IntWidth() >= 64 && facecam.IntHeight() >= 64 {
+	if facecam != nil && facecam.Width > 0 && facecam.Height > 0 {
 		// Layout Split 9:16: Topo Facecam (1080x640) + Base Gameplay (1080x1280)
-		fx, fy, fw, fh := facecam.IntX(), facecam.IntY(), facecam.IntWidth(), facecam.IntHeight()
+		// Normaliza coordenadas da Facecam (referência 1920x1080 ou proporção 0..1) para evitar overflow em vídeos 720p/1080p
+		rx, ry, rw, rh := facecam.X, facecam.Y, facecam.Width, facecam.Height
+		if rw > 1.0 || rh > 1.0 {
+			rx = rx / 1920.0
+			ry = ry / 1080.0
+			rw = rw / 1920.0
+			rh = rh / 1080.0
+		}
+		rw = math.Max(0.10, math.Min(0.85, rw))
+		rh = math.Max(0.10, math.Min(0.85, rh))
+		rx = math.Max(0.0, math.Min(1.0-rw, rx))
+		ry = math.Max(0.0, math.Min(1.0-rh, ry))
+
 		vFilters = append(vFilters,
 			fmt.Sprintf("[0:v]split=2[v_cam_src][v_game_src];"+
-				"[v_cam_src]crop=%d:%d:%d:%d,scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[v_cam];"+
+				"[v_cam_src]crop='iw*%.4f:ih*%.4f:iw*%.4f:ih*%.4f',scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[v_cam];"+
 				"[v_game_src]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[v_game];"+
 				"[v_cam][v_game]vstack=inputs=2[v_base]",
-				fw, fh, fx, fy,
+				rw, rh, rx, ry,
 			),
 		)
 	} else if useBlurBg {
@@ -262,76 +320,70 @@ func ExecuteRender(in RenderInput, onProgress func(pct float64, msg string)) (*R
 	filterComplex := strings.Join(vFilters, ";")
 
 	// 7. Monta comando FFmpeg com telemetria em tempo real (-progress pipe:1)
-	encoder := DetectBestEncoder("")
-	args := []string{
-		"-y",
-		"-ss", fmt.Sprintf("%.3f", startSec),
-		"-t", fmt.Sprintf("%.3f", durationSec),
-		"-i", srcPath,
-		"-filter_complex", filterComplex,
-		"-map", currentV,
-		"-map", "0:a?",
+	preferred := in.RenderRequest.RenderEngine
+	if preferred == "" {
+		preferred = "auto"
 	}
-
-	if encoder == "h264_nvenc" {
-		args = append(args, "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21")
-	} else {
-		args = append(args, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22")
-	}
+	encoder := DetectBestEncoder(preferred)
 
 	audioNorm := true
 	if in.RenderRequest.AudioNormalize != nil {
 		audioNorm = *in.RenderRequest.AudioNormalize
 	}
-	if audioNorm {
-		args = append(args, "-af", "loudnorm=I=-14:TP=-1.5:LRA=11")
-	}
+	aFilters := BuildAudioFilterChain(audioOffset, audioNorm)
 
-	args = append(args,
-		"-pix_fmt", "yuv420p",
-		"-c:a", "aac",
-		"-b:a", "192k",
-		"-movflags", "+faststart",
-		"-progress", "pipe:1",
-		"-nostats",
-		outVideoPath,
-	)
+	runRender := func(currentEncoder string) error {
+		args := BuildFFmpegArgs(startSec, durationSec, srcPath, filterComplex, currentV, currentEncoder, aFilters, outVideoPath)
 
-	if onProgress != nil {
-		onProgress(5.0, fmt.Sprintf("Iniciando FFmpeg (%s) em 1080x1920...", encoder))
-	}
+		if onProgress != nil {
+			onProgress(5.0, fmt.Sprintf("Iniciando FFmpeg (%s) em 1080x1920...", currentEncoder))
+		}
 
-	cmd := exec.Command("ffmpeg", args...)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	var stderrBuf strings.Builder
-	cmd.Stderr = &stderrBuf
+		cmd := exec.Command("ffmpeg", args...)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		var stderrBuf strings.Builder
+		cmd.Stderr = &stderrBuf
 
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("falha ao iniciar ffmpeg: %w", err)
-	}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("falha ao iniciar ffmpeg: %w", err)
+		}
 
-	totalUs := durationSec * 1_000_000.0
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "out_time_us=") || strings.HasPrefix(line, "out_time_ms=") {
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				if us, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && us >= 0 {
-					pct := math.Min(98.0, math.Max(5.0, (us/totalUs)*95.0))
-					if onProgress != nil {
-						onProgress(math.Round(pct*10)/10, fmt.Sprintf("Renderizando MP4 9:16 (%.0f%%)...", pct))
+		totalUs := durationSec * 1_000_000.0
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if strings.HasPrefix(line, "out_time_us=") || strings.HasPrefix(line, "out_time_ms=") {
+				parts := strings.SplitN(line, "=", 2)
+				if len(parts) == 2 {
+					if us, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && us >= 0 {
+						pct := math.Min(98.0, math.Max(5.0, (us/totalUs)*95.0))
+						if onProgress != nil {
+							onProgress(math.Round(pct*10)/10, fmt.Sprintf("Renderizando MP4 9:16 (%.0f%%)...", pct))
+						}
 					}
 				}
 			}
 		}
+
+		if err := cmd.Wait(); err != nil {
+			return fmt.Errorf("erro durante execução do FFmpeg (%s): %v | %s", currentEncoder, err, stderrBuf.String())
+		}
+		return nil
 	}
 
-	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("erro durante execução do FFmpeg: %v | %s", err, stderrBuf.String())
+	err := runRender(encoder)
+	if err != nil && encoder == "h264_nvenc" {
+		if onProgress != nil {
+			onProgress(10.0, "NVENC falhou em tempo de execução, acionando fallback para libx264...")
+		}
+		encoder = "libx264"
+		err = runRender(encoder)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	if onProgress != nil {

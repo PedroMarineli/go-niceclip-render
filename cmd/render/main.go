@@ -27,6 +27,7 @@ func main() {
 
 	st := store.NewStore(os.Getenv("DATA_DIR"))
 	br := broker.NewBroker(os.Getenv("REDIS_ADDR"))
+	br.StartHeartbeat("render")
 
 	svc := &RenderService{
 		store:  st,
